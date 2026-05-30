@@ -14,7 +14,7 @@
 mod helpers;
 use std::path::Path;
 
-use helpers::{InstallPackage, prepare_dir_upload, prepare_file_upload};
+use helpers::{InstallPackage, prepare_dir_upload, prepare_file_upload, prepare_path_upload};
 
 use crate::{
     IdeviceError, IdeviceService, provider::IdeviceProvider,
@@ -24,7 +24,10 @@ use crate::{
 #[cfg(feature = "rsd")]
 use crate::{RsdService, provider::RsdProvider, rsd};
 #[cfg(feature = "rsd")]
-use helpers::{prepare_dir_upload_rsd, prepare_file_upload_rsd, prepare_file_upload_with_callback_rsd};
+use helpers::{
+    prepare_dir_upload_rsd, prepare_file_upload_rsd, prepare_file_upload_with_callback_rsd,
+    prepare_path_upload_rsd, prepare_path_upload_with_callback_rsd,
+};
 
 /// Install an application by first uploading the local package and then invoking InstallationProxy.
 ///
@@ -75,8 +78,14 @@ where
         inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
             .await
     } else {
-        let data = tokio::fs::read(&local_path).await?;
-        install_bytes_with_callback(provider, data, options, callback, state).await
+        let InstallPackage {
+            remote_package_path,
+            options,
+        } = prepare_path_upload(provider, local_path, options).await?;
+        let mut inst = InstallationProxyClient::connect(provider).await?;
+
+        inst.install_with_callback(remote_package_path, Some(options), callback, state)
+            .await
     }
 }
 
@@ -107,8 +116,14 @@ where
         inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
             .await
     } else {
-        let data = tokio::fs::read(&local_path).await?;
-        install_bytes_with_callback_rsd(provider, handshake, data, options, callback, state).await
+        let InstallPackage {
+            remote_package_path,
+            options,
+        } = prepare_path_upload_rsd(provider, handshake, local_path, options).await?;
+        let mut inst = InstallationProxyClient::connect_rsd(provider, handshake).await?;
+
+        inst.install_with_callback(remote_package_path, Some(options), callback, state)
+            .await
     }
 }
 
@@ -119,13 +134,7 @@ where
 /// `install_package_with_callback_rsd`.
 #[cfg(feature = "rsd")]
 #[allow(clippy::too_many_arguments)]
-pub async fn install_package_with_upload_callback_rsd<
-    P: AsRef<Path>,
-    UploadFut,
-    UploadS,
-    Fut,
-    S,
->(
+pub async fn install_package_with_upload_callback_rsd<P: AsRef<Path>, UploadFut, UploadS, Fut, S>(
     provider: &mut impl RsdProvider,
     handshake: &mut rsd::RsdHandshake,
     local_path: P,
@@ -153,18 +162,22 @@ where
         inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
             .await
     } else {
-        let data = tokio::fs::read(&local_path).await?;
-        install_bytes_with_upload_callback_rsd(
+        let InstallPackage {
+            remote_package_path,
+            options,
+        } = prepare_path_upload_with_callback_rsd(
             provider,
             handshake,
-            data,
+            local_path,
             options,
             upload_callback,
             upload_state,
-            callback,
-            state,
         )
-        .await
+        .await?;
+        let mut inst = InstallationProxyClient::connect_rsd(provider, handshake).await?;
+
+        inst.install_with_callback(remote_package_path, Some(options), callback, state)
+            .await
     }
 }
 
@@ -217,8 +230,14 @@ where
         inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
             .await
     } else {
-        let data = tokio::fs::read(&local_path).await?;
-        upgrade_bytes_with_callback(provider, data, options, callback, state).await
+        let InstallPackage {
+            remote_package_path,
+            options,
+        } = prepare_path_upload(provider, local_path, options).await?;
+        let mut inst = InstallationProxyClient::connect(provider).await?;
+
+        inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
+            .await
     }
 }
 
@@ -248,8 +267,14 @@ where
         inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
             .await
     } else {
-        let data = tokio::fs::read(&local_path).await?;
-        upgrade_bytes_with_callback_rsd(provider, handshake, data, options, callback, state).await
+        let InstallPackage {
+            remote_package_path,
+            options,
+        } = prepare_path_upload_rsd(provider, handshake, local_path, options).await?;
+        let mut inst = InstallationProxyClient::connect_rsd(provider, handshake).await?;
+
+        inst.upgrade_with_callback(remote_package_path, Some(options), callback, state)
+            .await
     }
 }
 

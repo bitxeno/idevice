@@ -3,7 +3,7 @@ use chrono::Local;
 use futures::AsyncReadExt as _;
 use plist_macro::plist;
 use std::{future::Future, io::Cursor, path::Path};
-use tokio::io::{AsyncBufRead, AsyncSeek, BufReader};
+use tokio::io::{AsyncBufRead, AsyncReadExt as TokioAsyncReadExt, AsyncSeek, BufReader};
 
 use crate::{
     IdeviceError, IdeviceService,
@@ -111,12 +111,13 @@ where
 }
 
 /// Determines the type of package based on its content (IPA or IPCC).
-pub async fn determine_package_type<P: AsRef<[u8]>>(
-    package: &P,
-) -> Result<PackageType, IdeviceError> {
-    let mut package_cursor = BufReader::new(Cursor::new(package.as_ref()));
-
-    let mut archive = ZipFileReader::with_tokio(&mut package_cursor)
+pub async fn determine_package_type_from_reader<T>(
+    package: &mut T,
+) -> Result<PackageType, IdeviceError>
+where
+    T: AsyncBufRead + AsyncSeek + Unpin,
+{
+    let mut archive = ZipFileReader::with_tokio(&mut *package)
         .await
         .map_err(InstallationProxyError::from)?;
 
@@ -142,7 +143,10 @@ pub async fn determine_package_type<P: AsRef<[u8]>>(
         ))?
         .to_string();
 
-    let bundle_id = get_bundle_id(&mut package_cursor).await?;
+    drop(inside_folder);
+    drop(archive);
+
+    let bundle_id = get_bundle_id(package).await?;
 
     if folder_name.ends_with(".bundle") {
         Ok(PackageType::Ipcc)
@@ -153,6 +157,14 @@ pub async fn determine_package_type<P: AsRef<[u8]>>(
     }
 }
 
+/// Determines the type of package based on its in-memory content (IPA or IPCC).
+pub async fn determine_package_type<P: AsRef<[u8]>>(
+    package: &P,
+) -> Result<PackageType, IdeviceError> {
+    let mut package_cursor = BufReader::new(Cursor::new(package.as_ref()));
+    determine_package_type_from_reader(&mut package_cursor).await
+}
+
 /// Upload a single file to a destination path on device using AFC
 pub async fn afc_upload_file<F: AsRef<[u8]>>(
     afc: &mut AfcClient,
@@ -161,6 +173,28 @@ pub async fn afc_upload_file<F: AsRef<[u8]>>(
 ) -> Result<(), IdeviceError> {
     let mut fd = afc.open(remote_path, AfcFopenMode::WrOnly).await?;
     fd.write_entire(file.as_ref()).await?;
+    fd.close().await
+}
+
+/// Upload a local file to a destination path on device using AFC without loading it all into memory.
+pub async fn afc_upload_file_from_path(
+    afc: &mut AfcClient,
+    local_path: impl AsRef<Path>,
+    remote_path: &str,
+) -> Result<(), IdeviceError> {
+    let mut src = tokio::fs::File::open(local_path).await?;
+    let mut fd = afc.open(remote_path, AfcFopenMode::WrOnly).await?;
+    let mut buffer = vec![0; AFC_UPLOAD_CHUNK_SIZE];
+
+    loop {
+        let read = src.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+
+        fd.write_entire(&buffer[..read]).await?;
+    }
+
     fd.close().await
 }
 
@@ -209,6 +243,49 @@ where
     for chunk in file.chunks(AFC_UPLOAD_CHUNK_SIZE) {
         fd.write_entire(chunk).await?;
         uploaded_bytes += chunk.len();
+
+        for percent in progress_updates(uploaded_bytes, total_bytes, &mut last_reported_percent) {
+            callback((percent, state.clone())).await;
+        }
+    }
+
+    fd.close().await
+}
+
+/// Upload a local file to a destination path on device using AFC and report progress.
+pub async fn afc_upload_file_from_path_callback<Fut, S>(
+    afc: &mut AfcClient,
+    local_path: impl AsRef<Path>,
+    remote_path: &str,
+    callback: impl Fn((u64, S)) -> Fut,
+    state: S,
+) -> Result<(), IdeviceError>
+where
+    Fut: Future<Output = ()>,
+    S: Clone,
+{
+    let local_path = local_path.as_ref();
+    let total_bytes = tokio::fs::metadata(local_path).await?.len() as usize;
+    let mut src = tokio::fs::File::open(local_path).await?;
+    let mut fd = afc.open(remote_path, AfcFopenMode::WrOnly).await?;
+
+    if total_bytes == 0 {
+        callback((100, state)).await;
+        return fd.close().await;
+    }
+
+    let mut buffer = vec![0; AFC_UPLOAD_CHUNK_SIZE];
+    let mut uploaded_bytes = 0usize;
+    let mut last_reported_percent = 0u64;
+
+    loop {
+        let read = src.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+
+        fd.write_entire(&buffer[..read]).await?;
+        uploaded_bytes += read;
 
         for percent in progress_updates(uploaded_bytes, total_bytes, &mut last_reported_percent) {
             callback((percent, state.clone())).await;
@@ -269,7 +346,7 @@ pub async fn afc_upload_dir(
                 afc.mk_dir(&child_remote).await.ok();
                 queue.push_back((child_local, child_remote));
             } else if meta.is_file() {
-                afc_upload_file(afc, tokio::fs::read(&child_local).await?, &child_remote).await?;
+                afc_upload_file_from_path(afc, &child_local, &child_remote).await?;
                 // update progress after successful upload
                 uploaded_files = uploaded_files.saturating_add(1);
                 if total_files > 0 {
@@ -329,6 +406,37 @@ async fn upload_file_to_public_staging<P: AsRef<[u8]>>(
     })
 }
 
+/// Upload a local file path to `PublicStaging` and return its InstallationProxy path.
+async fn upload_path_to_public_staging(
+    provider: &dyn IdeviceProvider,
+    local_path: impl AsRef<Path>,
+) -> Result<InstallPackage, IdeviceError> {
+    let mut afc = AfcClient::connect(provider).await?;
+
+    ensure_public_staging(&mut afc).await?;
+
+    let local_path = local_path.as_ref();
+    let package_file = tokio::fs::File::open(local_path).await?;
+    let mut package_reader = BufReader::new(package_file);
+    let package_type = determine_package_type_from_reader(&mut package_reader).await?;
+
+    let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
+
+    let _ = afc.remove_all(&remote_path).await;
+    afc_upload_file_from_path(&mut afc, local_path, &remote_path).await?;
+
+    let options = match package_type {
+        PackageType::Ipcc => plist!({"PackageType": "CarrierBundle"}),
+        PackageType::Ipa(build_id) => plist!({"CFBundleIdentifier": build_id}),
+        PackageType::Unknown => plist!({}),
+    };
+
+    Ok(InstallPackage {
+        remote_package_path: remote_path,
+        options,
+    })
+}
+
 /// Upload a file to `PublicStaging` over RSD and return its InstallationProxy path
 #[cfg(feature = "rsd")]
 async fn upload_file_to_public_staging_rsd<P: AsRef<[u8]>>(
@@ -347,6 +455,38 @@ async fn upload_file_to_public_staging_rsd<P: AsRef<[u8]>>(
     let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
 
     afc_upload_file(&mut afc, file, &remote_path).await?;
+
+    let options = match package_type {
+        PackageType::Ipcc => plist!({"PackageType": "CarrierBundle"}),
+        PackageType::Ipa(build_id) => plist!({"CFBundleIdentifier": build_id}),
+        PackageType::Unknown => plist!({}),
+    };
+
+    Ok(InstallPackage {
+        remote_package_path: remote_path,
+        options,
+    })
+}
+
+/// Upload a local file path to `PublicStaging` over RSD and return its InstallationProxy path.
+#[cfg(feature = "rsd")]
+async fn upload_path_to_public_staging_rsd(
+    provider: &mut impl RsdProvider,
+    handshake: &mut rsd::RsdHandshake,
+    local_path: impl AsRef<Path>,
+) -> Result<InstallPackage, IdeviceError> {
+    let mut afc = AfcClient::connect_rsd(provider, handshake).await?;
+
+    ensure_public_staging(&mut afc).await?;
+
+    let local_path = local_path.as_ref();
+    let package_file = tokio::fs::File::open(local_path).await?;
+    let mut package_reader = BufReader::new(package_file);
+    let package_type = determine_package_type_from_reader(&mut package_reader).await?;
+
+    let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
+
+    afc_upload_file_from_path(&mut afc, local_path, &remote_path).await?;
 
     let options = match package_type {
         PackageType::Ipcc => plist!({"PackageType": "CarrierBundle"}),
@@ -385,6 +525,44 @@ where
     let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
 
     afc_upload_file_callback(&mut afc, file, &remote_path, callback, state).await?;
+
+    let options = match package_type {
+        PackageType::Ipcc => plist!({"PackageType": "CarrierBundle"}),
+        PackageType::Ipa(build_id) => plist!({"CFBundleIdentifier": build_id}),
+        PackageType::Unknown => plist!({}),
+    };
+
+    Ok(InstallPackage {
+        remote_package_path: remote_path,
+        options,
+    })
+}
+
+/// Upload a local file path to `PublicStaging` over RSD, reporting AFC upload progress.
+#[cfg(feature = "rsd")]
+async fn upload_path_to_public_staging_rsd_callback<Fut, S>(
+    provider: &mut impl RsdProvider,
+    handshake: &mut rsd::RsdHandshake,
+    local_path: impl AsRef<Path>,
+    callback: impl Fn((u64, S)) -> Fut,
+    state: S,
+) -> Result<InstallPackage, IdeviceError>
+where
+    Fut: Future<Output = ()>,
+    S: Clone,
+{
+    let mut afc = AfcClient::connect_rsd(provider, handshake).await?;
+
+    ensure_public_staging(&mut afc).await?;
+
+    let local_path = local_path.as_ref();
+    let package_file = tokio::fs::File::open(local_path).await?;
+    let mut package_reader = BufReader::new(package_file);
+    let package_type = determine_package_type_from_reader(&mut package_reader).await?;
+
+    let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
+
+    afc_upload_file_from_path_callback(&mut afc, local_path, &remote_path, callback, state).await?;
 
     let options = match package_type {
         PackageType::Ipcc => plist!({"PackageType": "CarrierBundle"}),
@@ -473,6 +651,26 @@ pub async fn prepare_file_upload(
     })
 }
 
+pub async fn prepare_path_upload(
+    provider: &dyn IdeviceProvider,
+    local_path: impl AsRef<Path>,
+    caller_options: Option<plist::Value>,
+) -> Result<InstallPackage, IdeviceError> {
+    let InstallPackage {
+        remote_package_path,
+        options,
+    } = upload_path_to_public_staging(provider, local_path).await?;
+    let full_options = plist!({
+        :<? caller_options,
+        :< options,
+    });
+
+    Ok(InstallPackage {
+        remote_package_path,
+        options: full_options,
+    })
+}
+
 #[cfg(feature = "rsd")]
 pub async fn prepare_file_upload_rsd(
     provider: &mut impl RsdProvider,
@@ -484,6 +682,28 @@ pub async fn prepare_file_upload_rsd(
         remote_package_path,
         options,
     } = upload_file_to_public_staging_rsd(provider, handshake, data).await?;
+    let full_options = plist!({
+        :<? caller_options,
+        :< options,
+    });
+
+    Ok(InstallPackage {
+        remote_package_path,
+        options: full_options,
+    })
+}
+
+#[cfg(feature = "rsd")]
+pub async fn prepare_path_upload_rsd(
+    provider: &mut impl RsdProvider,
+    handshake: &mut rsd::RsdHandshake,
+    local_path: impl AsRef<Path>,
+    caller_options: Option<plist::Value>,
+) -> Result<InstallPackage, IdeviceError> {
+    let InstallPackage {
+        remote_package_path,
+        options,
+    } = upload_path_to_public_staging_rsd(provider, handshake, local_path).await?;
     let full_options = plist!({
         :<? caller_options,
         :< options,
@@ -513,6 +733,37 @@ where
         options,
     } = upload_file_to_public_staging_rsd_callback(provider, handshake, data, callback, state)
         .await?;
+    let full_options = plist!({
+        :<? caller_options,
+        :< options,
+    });
+
+    Ok(InstallPackage {
+        remote_package_path,
+        options: full_options,
+    })
+}
+
+#[cfg(feature = "rsd")]
+pub async fn prepare_path_upload_with_callback_rsd<Fut, S>(
+    provider: &mut impl RsdProvider,
+    handshake: &mut rsd::RsdHandshake,
+    local_path: impl AsRef<Path>,
+    caller_options: Option<plist::Value>,
+    callback: impl Fn((u64, S)) -> Fut,
+    state: S,
+) -> Result<InstallPackage, IdeviceError>
+where
+    Fut: Future<Output = ()>,
+    S: Clone,
+{
+    let InstallPackage {
+        remote_package_path,
+        options,
+    } = upload_path_to_public_staging_rsd_callback(
+        provider, handshake, local_path, callback, state,
+    )
+    .await?;
     let full_options = plist!({
         :<? caller_options,
         :< options,

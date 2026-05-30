@@ -27,6 +27,9 @@ pub mod packet;
 /// The magic number used in AFC protocol communications
 pub const MAGIC: u64 = 0x4141504c36414643;
 
+/// Maximum transfer size for file operations (1MB)
+pub(crate) const MAX_TRANSFER: usize = 1024 * 1024; // this is what libimobiledevice uses in afcclient
+
 /// Client for interacting with the AFC service on iOS devices
 #[derive(Debug)]
 pub struct AfcClient {
