@@ -454,6 +454,7 @@ async fn upload_file_to_public_staging_rsd<P: AsRef<[u8]>>(
 
     let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
 
+    let _ = afc.remove_all(&remote_path).await;
     afc_upload_file(&mut afc, file, &remote_path).await?;
 
     let options = match package_type {
@@ -486,6 +487,7 @@ async fn upload_path_to_public_staging_rsd(
 
     let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
 
+    let _ = afc.remove_all(&remote_path).await;
     afc_upload_file_from_path(&mut afc, local_path, &remote_path).await?;
 
     let options = match package_type {
@@ -524,6 +526,7 @@ where
 
     let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
 
+    let _ = afc.remove_all(&remote_path).await;
     afc_upload_file_callback(&mut afc, file, &remote_path, callback, state).await?;
 
     let options = match package_type {
@@ -562,6 +565,7 @@ where
 
     let remote_path = format!("{PUBLIC_STAGING}/{}", package_type.get_remote_file()?);
 
+    let _ = afc.remove_all(&remote_path).await;
     afc_upload_file_from_path_callback(&mut afc, local_path, &remote_path, callback, state).await?;
 
     let options = match package_type {
@@ -623,6 +627,7 @@ async fn upload_dir_to_public_staging_rsd<P: AsRef<Path>>(
 
     let remote_path = format!("{PUBLIC_STAGING}/{remote_folder_name}");
 
+    let _ = afc.remove_all(&remote_path).await;
     afc_upload_dir(&mut afc, file, &remote_path).await?;
 
     Ok(InstallPackage {
