@@ -39,7 +39,7 @@ pub fn make_cert(
 
     // Set validity (10 years)
     let validity = Validity::from_now(std::time::Duration::from_secs(
-        365 * 9 * 12 * 31 * 24 * 60 * 60, // idk like 9 years
+        365 * 9 * 24 * 60 * 60, // idk like 9 years
     ))?;
 
     let signing_key = SigningKey::<Sha256>::new(signing_key.clone());
